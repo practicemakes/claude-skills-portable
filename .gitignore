@@ -1,0 +1,6 @@
+.DS_Store
+*.bak
+.idea/
+.claude/
+# Python bytecode from running the .py hooks/scripts locally
+__pycache__/

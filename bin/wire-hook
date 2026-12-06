@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Wire one hook into ~/.claude/settings.json — what the installers call for every hook they ship.
+
+    wire-hook EVENT [--matcher M] [--timeout N] [--async] -- COMMAND...
+    wire-hook EVENT --retire -- COMMAND...
+    wire-hook --prune DIR
+
+A hook is known by its event and its script's file name, never its full command, so a clone moved
+to another path, or a hook you added by hand with other flags, still counts as wired. Three cases:
+
+  [skip]  already in settings.json under EVENT — left exactly as you have it
+  [off]   wired once, then removed — your call, so it stays removed; delete its line from
+          ~/.claude/claude-skills-hooks to have the next install put it back
+  [wire]  never seen — appended as its own group
+
+--retire is for a hook this repo deleted: its wiring would call a missing script on every EVENT,
+so it is taken out of settings.json wherever it is found ([retire]), whatever the path.
+
+--prune is for an upgrade: it takes out every hook whose script lives under DIR and no longer
+exists there ([prune]) — what a re-import over an older copy leaves when upstream deleted a hook
+without a --retire line, or the older copy predates wire-hook and was wired by hand.
+
+Every hook it sees is recorded in ~/.claude/claude-skills-hooks, which is how removal is told
+apart from never-installed. A script missing from this clone (the portable bundle leaves some out)
+is skipped silently. CLAUDE_SKILLS_NO_WIRE=1 prints the snippet instead of writing it.
+"""
+import json
+import os
+import re
+import shutil
+import sys
+
+SETTINGS = os.path.expanduser("~/.claude/settings.json")
+RECORD = os.path.expanduser("~/.claude/claude-skills-hooks")
+
+
+def script_of(command):
+    """The hook script a command runs: the first word that names a .sh or .py file."""
+    for word in command.split():
+        if re.search(r"\.(sh|py)$", word):
+            return word
+    return None
+
+
+def write(settings):
+    if os.path.exists(SETTINGS) and not os.path.exists(SETTINGS + ".claude-skills.bak"):
+        shutil.copy2(SETTINGS, SETTINGS + ".claude-skills.bak")
+    os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+    tmp = SETTINGS + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(settings, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, SETTINGS)
+
+
+def prune(root):
+    root = os.path.realpath(os.path.expanduser(root)) + os.sep
+    try:
+        with open(SETTINGS) as f:
+            settings = json.load(f)
+    except (FileNotFoundError, ValueError):
+        return 0
+    def dead(h):
+        script = script_of(h.get("command", "")) or ""
+        script = os.path.realpath(os.path.expanduser(script.replace("$HOME", "~"))) if script else ""
+        return script.startswith(root) and not os.path.exists(script)
+    changed = False
+    for event, groups in list(settings.get("hooks", {}).items()):
+        for g in groups:
+            for h in [h for h in g.get("hooks", []) if dead(h)]:
+                print(f"  [prune] {event:<16} {os.path.basename(script_of(h['command']))} (script gone)")
+                changed = True
+            g["hooks"] = [h for h in g.get("hooks", []) if not dead(h)]
+        groups[:] = [g for g in groups if g.get("hooks")]
+        if not groups:
+            del settings["hooks"][event]
+    if changed:
+        write(settings)
+    return 0
+
+
+def main(argv):
+    if argv[:1] == ["--prune"] and len(argv) == 2:
+        return prune(argv[1])
+    if "--" not in argv or argv.index("--") < 1:
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    opts, command = argv[: argv.index("--")], " ".join(argv[argv.index("--") + 1 :])
+    event, matcher, timeout, run_async, retire = opts[0], None, 5, False, False
+    rest = iter(opts[1:])
+    for o in rest:
+        if o == "--matcher":
+            matcher = next(rest)
+        elif o == "--timeout":
+            timeout = int(next(rest))
+        elif o == "--async":
+            run_async = True
+        elif o == "--retire":
+            retire = True
+    script = script_of(command)
+    if not script or (not retire and not os.path.exists(script)):
+        return 0
+    name = os.path.basename(script)
+    key = f"{event}:{name}"
+
+    hook = {"type": "command", "command": command, "timeout": timeout}
+    if run_async:
+        hook["async"] = True
+    group = ({"matcher": matcher} if matcher else {}) | {"hooks": [hook]}
+    label = f"{event:<16} {name}{' ' + matcher if matcher else ''}"
+
+    if os.environ.get("CLAUDE_SKILLS_NO_WIRE"):
+        print(f"  [print] {label}\n          {json.dumps(group)}")
+        return 0
+
+    try:
+        with open(SETTINGS) as f:
+            settings = json.load(f)
+    except FileNotFoundError:
+        settings = {}
+    except ValueError as e:
+        print(f"  [warn]  {label}: {SETTINGS} isn't valid JSON ({e}); add by hand:\n          {json.dumps(group)}")
+        return 0
+    try:
+        with open(RECORD) as f:
+            seen = {line.strip() for line in f if line.strip()}
+    except FileNotFoundError:
+        seen = set()
+
+    groups = settings.setdefault("hooks", {}).setdefault(event, [])
+    ours = lambda h: os.path.basename(script_of(h.get("command", "")) or "") == name
+    present = any(ours(h) for g in groups for h in g.get("hooks", []))
+    if retire:
+        if present:
+            for g in groups:
+                g["hooks"] = [h for h in g.get("hooks", []) if not ours(h)]
+            groups[:] = [g for g in groups if g["hooks"]]
+            if not groups:
+                del settings["hooks"][event]
+            write(settings)
+            print(f"  [retire] {label}")
+        return 0
+    if present:
+        print(f"  [skip]  {label}")
+    elif key in seen:
+        print(f"  [off]   {label} (you removed it; see ~/.claude/claude-skills-hooks)")
+    else:
+        groups.append(group)
+        write(settings)
+        print(f"  [wire]  {label}")
+    if key not in seen:
+        with open(RECORD, "a") as f:
+            f.write(key + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

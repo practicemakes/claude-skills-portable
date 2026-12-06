@@ -1,0 +1,66 @@
+# Walter — Herdr space template, and the project list
+#
+# This is the shipped example. The board actually built is this machine's own
+# ~/.config/walter/spaces.toml, which herdr-spaces.py and the dashboard
+# read when it exists (falling back to this file). Copy this there and edit, or
+# let /gear write it from the repos and Jira projects it finds.
+#
+# Every [[space]] is a project. This file is the project list the dashboard's
+# filters, autoscale controls and Jira list are driven from, in this order.
+#
+# ONE SESSION PER PROJECT, THEN AUTOSCALE. Each project is seeded with a single
+# session; more come from `--scale` (or the dashboard's +/-), up to 4 tabs x 4
+# panes = 16. A full board used to be 39 sessions booted up front, each paying
+# its MCP cold start and holding context whether or not there was work. Now the
+# board is as wide as the work:
+#
+#   ./scripts/herdr-spaces.py --scale acme --to 4     # or --by 1 / --by -1
+#
+# Scaling down stops only idle sessions (longest idle first) and keeps their
+# panes as slots, which the next scale-up restarts in place.
+#
+# Keys per space:
+#   label    the space name, and the default agent-name prefix (acme1, acme2, ...)
+#   dirs     where the project may scale into. Seed pane cwds are added
+#            automatically; list a second repo here so it is reachable. These
+#            are also the repos `--ticket KEY` searches for the ticket's worktrees.
+#   jira     optional. `project` is the Jira key whose To Do tickets list on the
+#            dashboard, and how `--ticket KEY` finds its space; `prompt` is the
+#            first prompt a ticket's Start button sends, with {key} replaced.
+#   presets  optional. First prompts the dashboard's + session lists ahead of the commands.
+#            One ending in " …" takes an argument: its click fills the prompt box
+#            ("/acme-iterate ") for the ticket or PR, instead of starting at once.
+#   tab      the seed layout. Panes auto-arrange in row-major order; more than 6
+#            in a tab is refused — fan-out belongs in tabs.
+#
+# `{root}` and anything else under [vars] is substituted into cwd/dirs values.
+#
+# SPACE ORDER IS KEYBOARD ORDER. prefix+shift+1..9 jumps by position, so the
+# order below is the order the spaces are built in and the order they answer to.
+
+[vars]
+root = "~/src"
+
+# A product with a backend and a frontend repo that ship together: one space,
+# both repos reachable, tickets from the ACME Jira project.
+[[space]]
+label = "acme"
+dirs = ["{root}/acme-backend", "{root}/acme-frontend"]
+jira = { project = "ACME", prompt = "/acme-next {key}" }
+presets = ["/acme-next", "/acme-queue"]
+# lander = true   # Walter starts `/land <repo>` here once 2+ orchestrators touch this space's
+#                 # first dir, so one session takes its PRs to main one at a time. Turn it on for
+#                 # a repo whose ruleset requires branches up to date, where parallel catch-ups pile up.
+
+  [[space.tab]]
+  name = "acme"
+  panes = [{ cwd = "{root}/acme-backend", agent = "acme1" }]
+
+# Tooling: a trunk-based repo with no Jira project.
+[[space]]
+label = "tools"
+dirs = ["{root}/claude-skills"]
+
+  [[space.tab]]
+  name = "tools"
+  panes = [{ cwd = "{root}/claude-skills", agent = "tools1" }]

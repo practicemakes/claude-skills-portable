@@ -1,0 +1,215 @@
+#!/bin/bash
+# ci-wait — block until a PR's checks reach a terminal state, then exit with ONE summary line.
+#
+#   ci-wait [<pr>] [--repo owner/name] [--max <minutes>] [--interval <seconds>] [--all]
+#
+# By default it waits only on the checks the PR's BASE branch requires (rulesets + classic
+# branch protection) — the merge gate. Non-required checks (a preview deploy, an E2E smoke) are
+# reported in the summary line but never hold it: a preview deploy finished last on 16 of 18
+# acme PRs (2026-11-03) and added ~3 min (p90 4.4) to every wait for nothing the merge
+# needed. `--all` restores waiting on every check; a base with no required checks falls back to it.
+#
+# Launch it with Bash `run_in_background: true` and end your turn: the harness re-invokes you the
+# moment it exits, and it exits the moment CI is decided. Nothing else to arm, nothing to poll.
+#
+# Exit codes (the summary line says the same thing in words):
+#   0  every check passed/skipped          1  a check failed or was cancelled (fail-fast)
+#   3  no checks ever registered            4  PR merged or closed while waiting
+#   124 --max reached with checks pending   2  usage / gh error
+#
+# Required mode GREEN, bound to the head SHA: every required name has reported and none is
+# pending/failed. A required name not yet reported (a `needs:` job registers only once its
+# dependencies finish) holds it while any workflow run for that SHA is still active, or for
+# CI_WAIT_SHORTFALL seconds; after that it is accepted with the missing names in the line.
+#
+# --all mode GREEN, bound to the PR's current head SHA, needs all of:
+#   • no pending/failed check in `gh pr checks`, and no workflow run for that SHA still
+#     queued/waiting/in progress in `gh run list --commit` (a run is visible before its check is);
+#   • the newest check finished >= CI_WAIT_SETTLE seconds ago (default 45) — a backstop for a
+#     workflow that hasn't been queued yet;
+#   • at least as many distinct check runs as the previous head had — unless this head has been
+#     watched for CI_WAIT_SHORTFALL seconds (default 300), since path filters legitimately skip some.
+# Either mode, after `gh pr ready`: the ready run can appear ~40s after the event, and until it
+# does the draft run's checks read GREEN (2026-12-01). For CI_WAIT_READY seconds after the event
+# (default 120) GREEN needs a run created since it, and holds while any such run is active.
+# A push mid-wait rebinds to the new head. Seen 2026-10-02 on a work-repo PR: "GREEN after 2
+# checks" seconds after a push, before "Client (lint + test)" had even been queued.
+#
+# Why this exists (transcripts 2026-09-06..27, 1570 files): waits were hand-rolled
+# `for i in $(seq 1 30); do …; sleep 30; done` loops whose match condition rarely fired early, so
+# they ran their whole 15-min ceiling while CI had long finished and the user re-prompted
+# ("still waiting?"). `timeout 900 gh run watch` exited 127 instantly — macOS has no `timeout`.
+# `gh pr checks --watch` exits early when no checks have registered yet. This script owns all
+# three: its own deadline, a grace window for checks to appear, and fail-fast on the first red.
+# hooks/ci-wait-guard.py denies the hand-rolled shapes and points here.
+
+set -u
+pr="" repo=() max_min=45 interval=20 mode=required
+ready_s=${CI_WAIT_READY:-120} grace_s=${CI_WAIT_GRACE:-180} settle_s=${CI_WAIT_SETTLE:-45} shortfall_s=${CI_WAIT_SHORTFALL:-300}
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --repo) repo=(--repo "$2"); export GH_REPO="$2"; shift 2 ;;
+        --max) max_min="$2"; shift 2 ;;
+        --interval) interval="$2"; shift 2 ;;
+        --all) mode=all; shift ;;
+        -h|--help) sed -n '2,39p' "$0"; exit 0 ;;
+        *) pr="$1"; shift ;;
+    esac
+done
+
+start=$(date +%s)
+deadline=$((start + max_min * 60))
+elapsed() { local s=$(( $(date +%s) - start )); printf '%dm%02ds' $((s / 60)) $((s % 60)); }
+target="PR ${pr:-(current branch)}"
+# Distinct check-run names on a commit ({owner}/{repo} resolves from cwd or GH_REPO).
+check_runs() { gh api "repos/{owner}/{repo}/commits/$1/check-runs?per_page=100" \
+                   --jq '[.check_runs[].name] | unique | length' 2>/dev/null || echo 0; }
+# Required check names for a base branch, one per line: rulesets, then classic protection (404s
+# on a repo without it — ignored).
+# `gh api` prints the error body to stdout on a 404, so keep output only from a call that succeeded.
+required_names() {
+    local r p
+    r=$(gh api "repos/{owner}/{repo}/rules/branches/$1" \
+            --jq '.[] | select(.type == "required_status_checks")
+                  | .parameters.required_status_checks[].context' 2>/dev/null) || r=""
+    p=$(gh api "repos/{owner}/{repo}/branches/$1/protection/required_status_checks" \
+            --jq '.contexts[]' 2>/dev/null) || p=""
+    printf '%s\n%s\n' "$r" "$p" | grep -v '^$' | sort -u; }
+# Prints why GREEN must wait for the ready run, or nothing. ready_at is looked up once.
+ready_at=""
+ready_pending() {
+    [ "$(jq -r '.isDraft' <<<"$view")" = false ] || return 0
+    if [ -z "$ready_at" ]; then
+        ready_at=$(gh api "repos/{owner}/{repo}/issues/$(jq -r '.number' <<<"$view")/timeline?per_page=100" \
+                       --paginate --jq '.[] | select(.event == "ready_for_review") | .created_at' 2>/dev/null | tail -1)
+        ready_at=${ready_at:-none}
+    fi
+    [ "$ready_at" = none ] && return 0
+    local age runs
+    age=$(( now - $(jq -rn --arg t "$ready_at" '$t | fromdateiso8601' 2>/dev/null || echo 0) ))
+    runs=$(gh run list --commit "$head" ${repo[@]+"${repo[@]}"} --limit 50 --json createdAt,status,workflowName \
+               2>/dev/null | jq -c --arg t "$ready_at" '[.[] | select(.createdAt >= $t)]' 2>/dev/null)
+    if [ "$(jq 'length' <<<"${runs:-[]}" 2>/dev/null || echo 0)" -eq 0 ]; then
+        [ "$age" -lt "$ready_s" ] && echo "no run yet since gh pr ready ${age}s ago"
+        return 0
+    fi
+    jq -r '[.[] | select(.status != "completed") | .workflowName] | unique
+           | if length > 0 then "ready run active: " + join(", ") else empty end' <<<"$runs"
+}
+head="" bound_at=$start expected=0 rebinds=0 req="" req_loaded=""
+
+while :; do
+    # A merged/closed PR never finishes its checks; say so instead of waiting out --max.
+    view=$(gh pr view $pr ${repo[@]+"${repo[@]}"} --json state,headRefOid,baseRefName,commits,isDraft,number 2>/dev/null)
+    pr_state=$(jq -r '.state // empty' <<<"$view" 2>/dev/null)
+    if [ -z "$pr_state" ]; then
+        echo "ci-wait: ERROR — gh could not resolve $target $(elapsed)"; exit 2
+    fi
+    if [ "$pr_state" != "OPEN" ]; then
+        echo "ci-wait: $target is $pr_state after $(elapsed) — stopped waiting"; exit 4
+    fi
+    sha=$(jq -r '.headRefOid' <<<"$view")
+    if [ "$mode" = required ] && [ -z "$req_loaded" ]; then
+        req_loaded=1
+        req=$(required_names "$(jq -r '.baseRefName // "main"' <<<"$view")")
+        [ -z "$req" ] && mode=all
+    fi
+    now=$(date +%s)
+    if [ "$sha" != "$head" ]; then
+        [ -n "$head" ] && rebinds=$((rebinds + 1))
+        head=$sha bound_at=$now
+        prev=$(jq -r '.commits | if length > 1 then .[-2].oid else empty end' <<<"$view")
+        expected=0; [ -n "$prev" ] && expected=$(check_runs "$prev")
+    fi
+    at="${head:0:7}"; [ "$rebinds" -gt 0 ] && at="$at, rebound ${rebinds}× on push"
+
+    # `gh pr checks` exits non-zero on pending/failed; the JSON is still on stdout.
+    json=$(gh pr checks $pr ${repo[@]+"${repo[@]}"} --json name,bucket,link,completedAt,workflow 2>/dev/null)
+    [ -z "$json" ] && json='[]'
+    total=$(jq 'length' <<<"$json" 2>/dev/null || echo 0)
+    pending="" why=""
+
+    if [ "$total" -eq 0 ]; then
+        if [ $((now - start)) -ge "$grace_s" ]; then
+            echo "ci-wait: $target has no checks registered after $(elapsed) ($at)"; exit 3
+        fi
+    elif [ "$mode" = required ]; then
+        # jq: $r = required names; split the checks into required (gate) and the rest (report).
+        sel() { jq -r --arg r "$req" '($r | split("\n")) as $r | '"$1" <<<"$json"; }
+        bad=$(sel '[.[] | select(.name | IN($r[])) | select(.bucket == "fail" or .bucket == "cancel")
+                    | "\(.name) (\(.bucket)) \(.link)"] | join("; ")')
+        if [ -n "$bad" ]; then
+            echo "ci-wait: $target RED after $(elapsed) ($at) — $bad"; exit 1
+        fi
+        pending=$(sel '[.[] | select(.name | IN($r[])) | select(.bucket == "pending") | .name] | join(", ")')
+        missing=$(sel '[.[].name] as $have | [$r[] | select(IN($have[]) | not)] | join(", ")')
+        if [ -z "$pending" ] && [ -n "$missing" ]; then
+            active=$(gh run list --commit "$head" ${repo[@]+"${repo[@]}"} --limit 50 \
+                         --json status 2>/dev/null | jq '[.[] | select(.status != "completed")] | length' 2>/dev/null)
+            if [ "${active:-0}" -gt 0 ] || [ $((now - bound_at)) -lt "$shortfall_s" ]; then
+                pending="required not yet reported: $missing"
+            else
+                why=" — required never reported: $missing"
+            fi
+        fi
+        # A required check skipped by an earlier run of a workflow that is running again on this
+        # SHA is stale: `gh pr checks` keeps one row per name, and a `needs:` job registers late.
+        # Seen 11-18 on an acme monorepo PR: right after `gh pr ready`, the draft run's skipped
+        # "Test" read GREEN while the ready run's Test (web/mobile) were still going.
+        if [ -z "$pending" ]; then
+            skipwf=$(sel '[.[] | select(.name | IN($r[])) | select(.bucket == "skipping") | .workflow // empty]
+                          | unique | join("\n")')
+            if [ -n "$skipwf" ]; then
+                live=$(gh run list --commit "$head" ${repo[@]+"${repo[@]}"} --limit 50 \
+                           --json status,workflowName 2>/dev/null \
+                       | jq -r --arg w "$skipwf" '($w | split("\n")) as $w
+                             | [.[] | select(.status != "completed") | select(.workflowName | IN($w[]))
+                                | .workflowName] | unique | join(", ")' 2>/dev/null)
+                [ -n "$live" ] && pending="required check skipped by an earlier run; $live running again"
+            fi
+        fi
+        # A jq failure must never read as green: no count → keep waiting.
+        n=$(sel '[.[] | select(.name | IN($r[]))] | length' 2>/dev/null)
+        [ -z "$n" ] && pending="${pending:-unreadable checks JSON}"
+        [ -z "$pending" ] && pending=$(ready_pending)
+        if [ -z "$pending" ]; then
+            other=$(sel '[.[] | select(.name | IN($r[]) | not) | select(.bucket == "pending" or .bucket == "fail" or .bucket == "cancel")
+                          | "\(.name) (\(.bucket))"] | join(", ")')
+            [ -n "$other" ] && why="$why — not required: $other"
+            echo "ci-wait: $target GREEN after $(elapsed) ($at) — $n required checks passed/skipped$why"; exit 0
+        fi
+    else
+        bad=$(jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel")
+                      | "\(.name) (\(.bucket)) \(.link)"] | join("; ")' <<<"$json")
+        if [ -n "$bad" ]; then
+            echo "ci-wait: $target RED after $(elapsed) ($at) — $bad"; exit 1
+        fi
+        pending=$(jq -r '[.[] | select(.bucket == "pending") | .name] | join(", ")' <<<"$json")
+        if [ -z "$pending" ]; then
+            pending=$(gh run list --commit "$head" ${repo[@]+"${repo[@]}"} --limit 50 \
+                          --json status,workflowName 2>/dev/null \
+                      | jq -r '[.[] | select(.status != "completed") | "\(.workflowName) (\(.status))"]
+                               | join(", ")' 2>/dev/null)
+        fi
+        if [ -z "$pending" ]; then
+            newest=$(jq '[.[].completedAt // empty | fromdateiso8601] | max // 0' <<<"$json" 2>/dev/null || echo 0)
+            have=$(check_runs "$head")
+            if [ $((now - newest)) -lt "$settle_s" ]; then
+                pending="settling (newest check finished $((now - newest))s ago)"
+            elif [ "$have" -lt "$expected" ] && [ $((now - bound_at)) -lt "$shortfall_s" ]; then
+                pending="$have of $expected check runs the previous head had"
+            elif pending=$(ready_pending); [ -n "$pending" ]; then
+                :
+            else
+                [ "$have" -lt "$expected" ] && why=" — $have vs $expected check runs on the previous head, accepted after ${shortfall_s}s"
+                echo "ci-wait: $target GREEN after $(elapsed) ($at) — $total checks passed/skipped$why"; exit 0
+            fi
+        fi
+    fi
+
+    if [ "$now" -ge "$deadline" ]; then
+        echo "ci-wait: $target still pending after $(elapsed) (--max ${max_min}m, $at) — ${pending:-no checks yet}"
+        exit 124
+    fi
+    sleep "$interval"
+done

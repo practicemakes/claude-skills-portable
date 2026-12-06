@@ -1,0 +1,120 @@
+#!/bin/bash
+# companion-run — write a command the user runs in a companion shell, and read back what it printed.
+#
+#   companion-run <slug> [title...] <<'EOF'      write /tmp/<slug>/run.sh from the body on stdin;
+#   <commands>                                   prints the one line to hand the user
+#   EOF
+#   companion-run --read <slug>                  print /tmp/<slug>/out.txt if the run settled
+#   companion-run --status <slug>...             one line per slug: settled / not run / stale / running
+#
+# --read exits 0 when out.txt is from the current script and ends in EXIT=, 1 when it was never run
+# or is older than the script, 2 when it's still running or was killed part-way.
+#
+# The script it writes:
+#   • prints to the screen AND /tmp/<slug>/out.txt. The tee is a pipeline the script re-runs itself
+#     through, not `exec > >(tee)`, so when the user gets the prompt back the file is complete.
+#   • traces each command (`set -x`), so out.txt reads as command-then-output, and stops on the
+#     first failure (`set -e`). `--keep-going` before the slug drops the -e.
+#   • runs in the directory companion-run was called from, wherever the companion shell is.
+#   • ends with EXIT=<code>, which is how --read tells finished from half-written.
+#   • runs at nice 10, inherited by everything it starts, so a heavy build yields to what the user
+#     is doing and costs nothing on an idle machine. A cold mobile build (2026-11-07) held all 12
+#     cores for 3 min at nice 0; coreaudiod logged ~1,200 overloads/min, the user's audio-routing
+#     app starved, and their Bluetooth headphones crackled and dropped.
+# Two helpers for the body:
+#   interactive <cmd...>   runs on the real terminal (logins, prompts); only its exit code is logged
+#   secret VAR [prompt]    reads VAR from the terminal without echo, exports it, and turns tracing
+#                          off for the rest of the script, so neither the value nor a command
+#                          expanding it reaches out.txt
+#
+# Why: the user runs these in a Walter companion shell and can't paste output back from a pane.
+# Through 2026-10-26 sessions kept handing them `! cmd` lines, a pointer to where a command was
+# ("the command is in PR #1403's Before release section"), or commands with nothing to read back,
+# and the user had to ask for a runnable form each time. hooks/companion-press.py presses on those.
+
+set -u
+
+usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+valid() { [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "companion-run: bad slug '$1' (letters, digits, . _ -)" >&2; exit 2; }; }
+
+# settled|not run|stale|running, for one slug
+state() {
+  local dir=/tmp/$1 last
+  [ -f "$dir/run.sh" ] || { echo "no script"; return; }
+  [ -f "$dir/out.txt" ] || { echo "not run"; return; }
+  [ "$dir/run.sh" -nt "$dir/out.txt" ] && { echo "stale"; return; }
+  last=$(tail -n 1 "$dir/out.txt")
+  case "$last" in EXIT=*) echo "settled $last" ;; *) echo "running" ;; esac
+}
+
+case "${1:-}" in
+  ''|-h|--help) usage ;;
+  --status)
+    shift; [ $# -gt 0 ] || usage
+    for s in "$@"; do valid "$s"; printf '%-28s %s\n' "$s" "$(state "$s")"; done
+    exit 0 ;;
+  --read)
+    [ $# -eq 2 ] || usage; valid "$2"
+    st=$(state "$2")
+    case "$st" in
+      settled*) cat "/tmp/$2/out.txt"; exit 0 ;;
+      running) cat "/tmp/$2/out.txt"
+               echo "companion-run: no EXIT= line yet — still running, or stopped part-way" >&2; exit 2 ;;
+      stale) echo "companion-run: /tmp/$2/out.txt is older than run.sh — not run since it was rewritten" >&2; exit 1 ;;
+      *) echo "companion-run: /tmp/$2 — $st" >&2; exit 1 ;;
+    esac ;;
+esac
+
+errexit="set -e"
+if [ "$1" = "--keep-going" ]; then errexit="# --keep-going: no set -e"; shift; fi
+[ $# -ge 1 ] || usage
+slug=$1; shift; valid "$slug"
+title=${*:-$slug}
+[ -t 0 ] && { echo "companion-run: give the commands on stdin (a <<'EOF' heredoc)" >&2; exit 2; }
+body=$(cat)
+[ -n "${body//[[:space:]]/}" ] || { echo "companion-run: empty body" >&2; exit 2; }
+# heroku pg:psql fed by a heredoc or a `<` file prints nothing past "--> Connecting" and exits 0,
+# so an empty read passes as a clean one. Piped stdin, -f and -c print their rows (heroku 11.14,
+# 2026-11-27, reproduced on a staging app after a prod check came back empty the same day).
+if printf '%s\n' "$body" | grep -Ev '[[:space:]]-(c|f|-command|-file)[[:space:]=]' \
+   | grep -Eq '(heroku[^|#]*[[:space:]]|^[[:space:]]*)(pg:)?psql[^|#]*[[:space:]]<'; then
+  echo "companion-run: heroku pg:psql fed by a heredoc or < redirect prints no rows and exits 0;" \
+       "put the SQL in /tmp/$slug/*.sql and pass -f (or -c for one statement)" >&2; exit 2
+fi
+
+dir=/tmp/$slug
+mkdir -p "$dir" && chmod 700 "$dir"
+cwd=$(pwd)
+
+{
+  cat <<EOF
+#!/usr/bin/env bash
+# companion-run: $slug — $title
+# Written $(date -u +%FT%TZ) from $cwd. Prints to the screen and to $dir/out.txt;
+# the session reads it back with: companion-run --read $slug
+if [ -z "\${COMPANION_RUN_INNER:-}" ]; then
+  umask 077
+  COMPANION_RUN_INNER=1 bash "\$0" "\$@" 2>&1 | tee "$dir/out.txt"
+  exit "\${PIPESTATUS[0]}"
+fi
+interactive() { echo "-- interactive: \$*"; "\$@" </dev/tty >/dev/tty 2>/dev/tty; local rc=\$?; echo "-- rc=\$rc"; return \$rc; }
+secret() {
+  { set +x; } 2>/dev/null
+  # Non-canonical read: a canonical tty line caps at 1024 bytes and silently truncates a long token.
+  local v s; printf '%s: ' "\${2:-\$1}" >/dev/tty; s=\$(stty -g </dev/tty)
+  stty -icanon -echo </dev/tty; IFS= read -r v </dev/tty; stty "\$s" </dev/tty; echo >/dev/tty
+  export "\$1=\$v"; echo "-- \$1 read (\${#v} chars, not shown); tracing off from here"
+}
+trap '{ rc=\$?; set +x; } 2>/dev/null; echo "EXIT=\$rc"' EXIT
+echo "== $slug \$(date -u +%FT%TZ) — $title"
+renice -n 10 -p \$\$ >/dev/null 2>&1 || true
+cd $(printf '%q' "$cwd") || exit 1
+$errexit
+set -x
+EOF
+  printf '%s\n' "$body"
+} > "$dir/run.sh"
+chmod 700 "$dir/run.sh"
+rm -f "$dir/out.txt"
+
+echo "bash $dir/run.sh"

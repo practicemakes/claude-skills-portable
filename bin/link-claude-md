@@ -1,0 +1,72 @@
+#!/bin/bash
+# Link this repo's CLAUDE.md to ~/.claude/CLAUDE.md, without ever touching one that is yours.
+#
+#     link-claude-md SOURCE [TARGET]      TARGET defaults to ~/.claude/CLAUDE.md
+#
+# Your global CLAUDE.md is your own instructions for every session, so the rule is absolute:
+# a TARGET this repo didn't create is never moved, renamed, overwritten or written to. Cases:
+#
+#   [link]  nothing at TARGET: link it to SOURCE
+#   [skip]  TARGET already links to SOURCE
+#   [link]  TARGET links into another claude-skills clone (a moved checkout): relink to SOURCE
+#   [keep]  anything else: your file, your own symlink (dotfiles), a broken link, a directory.
+#           Left exactly as it is; prints the @import line that loads ours alongside yours.
+#   [keep]  ~/.claude/claude-skills-keep-claude-md exists: never link, even into an empty slot.
+#
+# It was once "move yours to CLAUDE.md.bak and link ours". That replaced a dotfiles symlink
+# without a backup, and a second install overwrote the first .bak. If an older install moved
+# yours aside, it is still at CLAUDE.md.bak and this prints how to put it back.
+set -u
+
+SOURCE="$1"
+TARGET="${2:-$HOME/.claude/CLAUDE.md}"
+KEEP_MARKER="$HOME/.claude/claude-skills-keep-claude-md"
+short="${TARGET/#$HOME/~}"
+
+# A link is ours if it points at SOURCE, or at the CLAUDE.md of a directory that is a
+# claude-skills clone (has install.sh and commands/iterate.md beside it).
+is_ours() {
+    local dest dir
+    dest="$(readlink "$TARGET")" || return 1
+    [ "$dest" = "$SOURCE" ] && return 0
+    [ "$(basename "$dest")" = "CLAUDE.md" ] || return 1
+    dir="$(dirname "$dest")"
+    [ -f "$dir/install.sh" ] && [ -f "$dir/commands/iterate.md" ]
+}
+
+keep_hint() {
+    echo "         To load the cost strategy as well, add this line to your file:"
+    echo "             @$SOURCE"
+}
+
+if [ -e "$KEEP_MARKER" ]; then
+    echo "  [keep] CLAUDE.md: ${KEEP_MARKER/#$HOME/~} is set; $short left as it is"
+    exit 0
+fi
+
+if [ ! -e "$SOURCE" ]; then
+    echo "  [skip] CLAUDE.md: not in this clone"
+    exit 0
+fi
+
+if [ -L "$TARGET" ] && is_ours; then
+    if [ "$(readlink "$TARGET")" = "$SOURCE" ]; then
+        echo "  [skip] CLAUDE.md already linked"
+    else
+        # Ours, from a clone that moved. rm + ln (not ln -f) so a lost race can't clobber.
+        rm "$TARGET" && ln -s "$SOURCE" "$TARGET" && echo "  [link] CLAUDE.md -> $short (relinked from a moved clone)"
+    fi
+elif [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
+    echo "  [keep] CLAUDE.md: $short is yours, left as it is"
+    keep_hint
+    exit 0
+else
+    mkdir -p "$(dirname "$TARGET")"
+    # No -f: if something appeared since the check above, fail rather than replace it.
+    ln -s "$SOURCE" "$TARGET" && echo "  [link] CLAUDE.md -> $short (loads in every session)"
+fi
+
+if [ -e "$TARGET.bak" ] || [ -L "$TARGET.bak" ]; then
+    echo "  [note] an older install moved your own CLAUDE.md to $short.bak. To go back to it:"
+    echo "             rm $short && mv $short.bak $short"
+fi

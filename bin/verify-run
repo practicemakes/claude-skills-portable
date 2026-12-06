@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Run this repo's `verify` commands from its iterate config, and record that they passed.
+
+    verify-run                 run every command; stamp the tree on success
+    verify-run --check [--dir D] [--repo OWNER/NAME]
+                               used by hooks/verify-gate.py: has HEAD's tree been verified?
+
+The stamp is keyed by git TREE hash, not commit SHA. /iterate verifies before it commits, so a SHA
+stamp could never match; a tree hash is the same for the working tree before the commit and for
+HEAD after it, and it changes if anything at all was edited in between.
+
+Full command output goes to a log file and only one line per command comes back, with the tail of
+the log on a failure, so a long Gradle run doesn't land in the session's context.
+
+Exit codes, run mode:   0 passed, 1 a command failed, 2 no verify commands for this repo,
+                        3 verify changed the tree, so what it checked isn't what's there now.
+Exit codes, --check:    0 verified or not applicable, 10 not verified. Anything that goes wrong
+                        here reports "error:" and exits 0: a broken gate must not block every PR.
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+EXAMPLES = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'examples')
+STAMP_MAX_AGE_DAYS = 14
+FAILURE_TAIL_LINES = 40
+
+
+def stamps_root():
+    return os.path.expanduser('~/.claude/verify-stamps')
+
+
+def git(args, cwd, env=None):
+    return subprocess.run(['git'] + args, cwd=cwd, env=env, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def repo_slug(top):
+    url = git(['remote', 'get-url', 'origin'], top)
+    match = re.search(r'[:/]([^/:]+/[^/]+?)(?:\.git)?/?$', url)
+    return match.group(1) if match else None
+
+
+def parse_verify(text):
+    """The `verify:` block of an iterate config, as {slug: [commands]}. No YAML dependency."""
+    result, current, inside = {}, None, False
+    for line in text.splitlines():
+        if not inside:
+            inside = bool(re.match(r'verify:\s*(#.*)?$', line))
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        if not line[0].isspace():
+            break
+        item = re.match(r'\s+-\s+(.*)', line)
+        if item:
+            if current:
+                result[current].append(re.sub(r'\s+#\s.*$', '', item.group(1)).strip())
+            continue
+        key = re.match(r'\s+([\w.-]+/[\w.-]+):\s*(#.*)?$', line)
+        if key:
+            current = key.group(1)
+            result[current] = []
+    return result
+
+
+def config_candidates(top, slug):
+    """The same order /iterate resolves its config in, plus a worktree's main checkout."""
+    yield os.path.join(top, '.claude', 'iterate.config.md')
+    common = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], top)
+    yield os.path.join(os.path.dirname(common), '.claude', 'iterate.config.md')
+    for example in sorted(glob.glob(os.path.join(EXAMPLES, '*', 'iterate.config.md'))):
+        with open(example) as handle:
+            text = handle.read()
+        if not re.search(r'slug:\s*' + re.escape(slug) + r'\s*$', text, re.M):
+            continue
+        first_path = re.search(r'^\s+path:\s*(\S+)', text, re.M)
+        if first_path:
+            yield os.path.join(os.path.expanduser(first_path.group(1)), '.claude',
+                               'iterate.config.md')
+        yield example
+
+
+def find_commands(top, slug):
+    for path in config_candidates(top, slug):
+        if os.path.isfile(path):
+            with open(path) as handle:
+                commands = parse_verify(handle.read()).get(slug)
+            if commands:
+                return commands
+    return None
+
+
+def working_tree_hash(top):
+    """The tree a commit of everything here would produce, without touching the real index."""
+    with tempfile.TemporaryDirectory() as scratch:
+        index = os.path.join(scratch, 'index')
+        real = git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], top)
+        if os.path.exists(real):
+            shutil.copyfile(real, index)
+        env = dict(os.environ, GIT_INDEX_FILE=index)
+        git(['add', '-A'], top, env)
+        return git(['write-tree'], top, env)
+
+
+def stamp_path(slug, tree):
+    return os.path.join(stamps_root(), slug.replace('/', '__'), tree)
+
+
+def prune_stamps():
+    cutoff = time.time() - STAMP_MAX_AGE_DAYS * 86400
+    for path in glob.glob(os.path.join(stamps_root(), '*', '*')):
+        if os.path.getmtime(path) < cutoff:
+            os.remove(path)
+
+
+def check(directory, expected_repo):
+    try:
+        top = git(['rev-parse', '--show-toplevel'], directory)
+        slug = repo_slug(top)
+        if not slug or (expected_repo and expected_repo.lower() != slug.lower()):
+            print('n/a')
+            return 0
+        if not find_commands(top, slug):
+            print('n/a')
+            return 0
+        tree = git(['rev-parse', 'HEAD^{tree}'], top)
+    except Exception as error:
+        print(f'error: {error}')
+        return 0
+    if os.path.exists(stamp_path(slug, tree)):
+        print(f'ok {slug} {tree}')
+        return 0
+    print(f'missing {slug} {tree}')
+    return 10
+
+
+def queued(command):
+    """A heavy verify command (Gradle, a test suite, a build) waits its turn in bin/heavy's
+    machine-wide queue, so several sessions verifying at once don't all build at once. A light one
+    runs at once; without heavy installed it runs as before."""
+    heavy = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'heavy')
+    if not os.access(heavy, os.X_OK):
+        return command
+    return f'{shlex.quote(heavy)} auto --shell /bin/bash -c {shlex.quote(command)}'
+
+
+INSTALL_COMMAND = re.compile(r'\b(yarn|npm|pnpm)\s+(install|ci|i)\b')
+
+
+def own_node_modules(top):
+    """An install in a checkout whose node_modules link into another checkout writes through the
+    links. On 2026-11-18 that re-pointed main's packages/*/node_modules/.bin at a worktree, and
+    main plus every linked worktree ran that tree's expo, jest and tsc. So refuse the install until
+    bin/node-modules-check passes."""
+    check = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'node-modules-check')
+    if not os.access(check, os.X_OK):
+        return True
+    result = subprocess.run([check, top], capture_output=True, text=True)
+    if result.returncode == 0:
+        return True
+    print(result.stdout, end='')
+    print('verify-run: refused to run an install here, since it would write through those links '
+          f'into another checkout. Run `node-modules-check --fix {top}`, then verify again.')
+    return False
+
+
+def missing_node_modules(top):
+    """A worktree nobody installed in fails lint as `sh: eslint: command not found` (exit 127),
+    which reads like a broken install and invites an `npm ci`. Name the real cause up front."""
+    check = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'node-modules-check')
+    if not os.access(check, os.X_OK):
+        return False
+    result = subprocess.run([check, top], capture_output=True, text=True)
+    if 'MISSING' not in result.stdout:
+        return False
+    print(result.stdout, end='')
+    print('verify-run: not run, since these dirs have no node_modules. Install them with '
+          f'`node-modules-check --fix {top}`, then verify again.')
+    return True
+
+
+def install_in_flight():
+    """On 2026-09-19 an `npm ci` in a shared client/ blanked node_modules/.bin for ~2 minutes and
+    every peer session's lint hit exit 127. Waiting is the fix; a second install breaks the tree."""
+    ps = subprocess.run(['ps', '-Ao', 'pid,etime,command'], capture_output=True, text=True).stdout
+    running = [line.strip() for line in ps.splitlines()[1:] if INSTALL_COMMAND.search(line)]
+    if running:
+        return ('verify-run: exit 127 while an install is running; wait for it and verify again, '
+                'don\'t start another:\n  ' + '\n  '.join(running[:3]))
+    return 'verify-run: exit 127 is a missing command; run `node-modules-check` here before installing.'
+
+
+def run():
+    top = git(['rev-parse', '--show-toplevel'], os.getcwd())
+    slug = repo_slug(top)
+    commands = find_commands(top, slug) if slug else None
+    if not commands:
+        print(f'verify-run: no verify commands configured for {slug or top}')
+        return 2
+    if not any(INSTALL_COMMAND.search(c) for c in commands) and missing_node_modules(top):
+        return 1
+
+    tree = working_tree_hash(top)
+    log_path = os.path.join(tempfile.gettempdir(),
+                            f'verify-run-{slug.replace("/", "__")}-{tree[:10]}.log')
+    with open(log_path, 'w') as log:
+        for command in commands:
+            if INSTALL_COMMAND.search(command) and not own_node_modules(top):
+                return 1
+            log.write(f'\n$ {command}\n')
+            log.flush()
+            started = time.time()
+            result = subprocess.run(queued(command), shell=True, executable='/bin/bash', cwd=top,
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+            elapsed = round(time.time() - started)
+            print(f"{'PASS' if result.returncode == 0 else 'FAIL'} {elapsed:>5}s  {command}",
+                  flush=True)
+            if result.returncode != 0:
+                log.flush()
+                with open(log_path) as written:
+                    print(''.join(written.readlines()[-FAILURE_TAIL_LINES:]), end='')
+                print(f'\nverify-run: failed, exit {result.returncode}. Full log: {log_path}')
+                if result.returncode == 127:
+                    print(install_in_flight())
+                return 1
+
+    after = working_tree_hash(top)
+    if after != tree:
+        changed = git(['status', '--short'], top)
+        print('verify-run: passed, but the commands changed the tree, so nothing was stamped. '
+              f'Review the changes, then run it again.\n{changed}')
+        return 3
+
+    path = stamp_path(slug, tree)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as stamp:
+        json.dump({'slug': slug, 'tree': tree, 'at': int(time.time()), 'commands': commands}, stamp)
+    prune_stamps()
+    print(f'verify-run: all {len(commands)} passed. Stamped tree {tree[:10]}. Full log: {log_path}')
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--check', action='store_true')
+    parser.add_argument('--dir', default=os.getcwd())
+    parser.add_argument('--repo')
+    args = parser.parse_args()
+    sys.exit(check(args.dir, args.repo) if args.check else run())
+
+
+if __name__ == '__main__':
+    main()

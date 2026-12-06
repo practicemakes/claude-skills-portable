@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""land-yield — would merging this PR step on a teammate's open PR?
+
+  land-yield <pr>          run inside the repo's checkout; read-only (fetches, pushes nothing)
+
+The first output line is the verdict, and the lines after it are the detail:
+
+  CLEAR      exit 0   no teammate's open PR shares a file with it
+  OVERLAP    exit 10  ask: shares files, or conflicts with someone the order doesn't put ahead
+  YIELD      exit 11  hold: merging it would conflict a PR whose author is ahead of you
+  CONFLICT   exit 12  it conflicts with main; files a teammate changed there are marked
+  NOT-YOURS  exit 13  someone else wrote it: approve it, and its author merges
+  ERROR      exit 2   couldn't tell; treat it as OVERLAP, never as CLEAR
+
+"Ahead" comes from `order: [first, second]` in .github/lander.yml on the default branch. It is one
+tracked list because two personal configs could each wait on the other. With no file, or an author
+it doesn't list, the verdict is at most OVERLAP, so a missing list can't deadlock two landers.
+Stacked PRs count. A PR by someone not ahead of you, with no commit in 14 days, doesn't: abandoned
+branches would turn every shared file into a question.
+"""
+import json
+import re
+import subprocess
+import sys
+import time
+
+STALE_DAYS = 14
+
+
+class Fail(Exception):
+    pass
+
+
+def run(*cmd, ok=(0,)):
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    if r.returncode not in ok:
+        raise Fail(f"{' '.join(cmd[:4])}: {(r.stderr or r.stdout).strip()[:200]}")
+    return r.returncode, r.stdout
+
+
+def git(*a, ok=(0,)):
+    return run("git", *a, ok=ok)
+
+
+def changed(main, head):
+    """Files a PR changes. --no-renames keeps a rename's old path, where a teammate's edit clashes."""
+    base = git("merge-base", main, head)[1].strip()
+    return set(git("diff", "--name-only", "--no-renames", "-z", base, head)[1].split("\0")) - {""}
+
+
+def trial(ours, theirs):
+    """(tree, conflicting files) of a merge done in the object store, with no checkout."""
+    out = git("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", ours, theirs,
+              ok=(0, 1))[1].split("\0")
+    return out[0], {f for f in out[1:] if f}
+
+
+def read_order(main):
+    code, text = git("show", f"{main}:.github/lander.yml", ok=(0, 128))
+    if code:
+        return None
+    m = re.search(r"^order:\s*\[([^\]]*)\]", text, re.M)
+    if not m:
+        raise Fail(".github/lander.yml has no `order: [a, b]` line")
+    return [x.strip().strip("\"'").lower() for x in m[1].split(",") if x.strip()]
+
+
+def is_ahead(order, author, me):
+    return bool(order) and author in order and me in order and order.index(author) < order.index(me)
+
+
+def teammates_in(base, main, path):
+    """Who else changed `path` on main since the PR branched. An unknown name counts as a teammate."""
+    mine = {git("config", k, ok=(0, 1))[1].strip().lower() for k in ("user.name", "user.email")}
+    names = set()
+    for line in git("log", "--format=%an%x09%ae", f"{base}..{main}", "--", path)[1].splitlines():
+        name, email = line.split("\t", 1)
+        if not {name.lower(), email.lower()} & mine and "[bot]" not in name:
+            names.add(name)
+    return sorted(names)
+
+
+def short(files, n=6):
+    files = sorted(files)
+    return ", ".join(files[:n]) + (f" (+{len(files) - n} more)" if len(files) > n else "")
+
+
+def check(pr):
+    me = run("gh", "api", "user", "--jq", ".login")[1].strip().lower()
+    mine = json.loads(run("gh", "pr", "view", pr, "--json", "author,baseRefName,headRefOid")[1])
+    author = mine["author"]
+    if not author.get("is_bot") and author["login"].lower() != me:
+        return 13, [f"NOT-YOURS #{pr} is {author['login']}'s: approve only, the author merges"]
+
+    base, head = mine["baseRefName"], mine["headRefOid"]
+    limit = 200
+    prs = json.loads(run("gh", "pr", "list", "--state", "open", "--limit", str(limit),
+                         "--json", "number,author,isDraft,headRefOid,title")[1])
+    if len(prs) == limit:
+        raise Fail(f"{limit}+ open PRs: the list may be cut short")
+    others = [p for p in prs if not p["isDraft"] and not p["author"].get("is_bot")
+              and p["author"]["login"].lower() != me]
+
+    git("fetch", "-q", "origin", f"+refs/heads/{base}:refs/remotes/origin/{base}",
+        f"refs/pull/{pr}/head", *[f"refs/pull/{p['number']}/head" for p in others])
+    main = git("rev-parse", f"refs/remotes/origin/{base}")[1].strip()
+
+    tree, conflicts = trial(main, head)
+    if conflicts:
+        fork = git("merge-base", main, head)[1].strip()
+        lines = [f"CONFLICT #{pr} conflicts with {base} in {len(conflicts)} file(s)"]
+        for f in sorted(conflicts):
+            who = teammates_in(fork, main, f)
+            lines.append(f"  {f}" + (f"  THEIRS: {', '.join(who)}" if who else ""))
+        return 12, lines
+
+    order = read_order(main)
+    files = changed(main, head)
+    # main as it would be after this PR's squash merge; a dangling commit git gc collects.
+    after = git("-c", "user.name=land-yield", "-c", "user.email=land-yield@localhost",
+                "commit-tree", tree, "-p", main, "-m", f"trial #{pr}")[1].strip()
+    code, detail, stale = 0, [], 0
+    for p in others:
+        login = p["author"]["login"]
+        ahead = is_ahead(order, login.lower(), me)
+        pushed = int(git("log", "-1", "--format=%ct", p["headRefOid"])[1])
+        if not ahead and time.time() - pushed > STALE_DAYS * 86400:
+            stale += 1
+            continue
+        shared = files & changed(main, p["headRefOid"])
+        if not shared:
+            continue
+        # Minus what already conflicts with main, which isn't this PR's doing.
+        clash = trial(after, p["headRefOid"])[1] - trial(main, p["headRefOid"])[1]
+        code = max(code, 11 if clash and ahead else 10)
+        detail.append(f"  #{p['number']} {login}{' (ahead of you)' if ahead else ''}: " +
+                      (f"CONFLICTS in {short(clash)}" if clash else f"merges cleanly, shares {short(shared)}")
+                      + f" | {p['title'][:60]}")
+    if order is None and detail:
+        detail.append(f"  no .github/lander.yml on {base}: nobody is ahead, so this asks instead of holding")
+    word = {0: "CLEAR", 10: "OVERLAP", 11: "YIELD"}[code]
+    return code, [f"{word} #{pr} @{head[:8]} against {len(others) - stale} open teammate PR(s)"
+                  + (f", {stale} stale ignored" if stale else "")] + detail
+
+
+def main():
+    if len(sys.argv) != 2 or not sys.argv[1].lstrip("#").isdigit():
+        print("usage: land-yield <pr>", file=sys.stderr)
+        return 2
+    try:
+        code, lines = check(sys.argv[1].lstrip("#"))
+    except (Fail, OSError, ValueError, KeyError) as e:
+        code, lines = 2, [f"ERROR {e}"]
+    print("\n".join(lines))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# claude-skills-update — keep this clone current with the repo it was cloned from.
+#
+#   claude-skills-update            fast-forward to the upstream, then re-run whichever installer
+#                                   the pull touched, and list hooks it ships that settings.json lacks
+#   claude-skills-update --check    fetch, at most once per CLAUDE_SKILLS_UPDATE_TTL (55m), and print
+#                                   the status as JSON
+#   claude-skills-update --status   print the status against the last fetch, no network
+#
+# Most of an update needs nothing: commands, hooks, the statusline and CLAUDE.md are symlinks into
+# this clone, so a pull is live the moment it lands. What a pull can't do alone is link a NEW
+# command or bin/ helper, wire a new hook, or rebuild Walter — re-running the installers does all
+# three, so this runs whichever one the pull touched.
+#
+# Readers — hooks/update-advisory.sh at SessionStart, Walter's header — use --status, which counts
+# against the refs the last fetch left (local git, milliseconds) and never touches the network.
+# Counting fresh rather than caching the count is what clears the notice the moment you pull by hand.
+# ~/.cache/claude-skills/update.json holds the last result; its mtime is the fetch throttle.
+set -euo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  link="$(readlink "$SELF")"
+  case "$link" in /*) SELF="$link" ;; *) SELF="$(dirname "$SELF")/$link" ;; esac
+done
+DIR="$(cd "$(dirname "$SELF")/.." && pwd)"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/claude-skills/update.json"
+# 55m, not 60: the cache is stamped after the fetch, so Walter's hourly --check would land a
+# second short of an hour and skip every other one.
+TTL="${CLAUDE_SKILLS_UPDATE_TTL:-3300}"
+SETTINGS="$HOME/.claude/settings.json"
+
+git_() { git -C "$DIR" "$@"; }
+
+# Hooks an installer wires (its wire-hook lines) that settings.json lacks and you never removed —
+# what's left when an install failed or ran with CLAUDE_SKILLS_NO_WIRE.
+unwired() {
+  local files=("$DIR/install.sh")
+  [ -d "$HOME/.config/walter" ] && files+=("$DIR/workstation/install.sh")
+  grep -h 'wire-hook"' "${files[@]}" 2>/dev/null | grep -v -- '--retire' \
+    | grep -oE 'hooks/[A-Za-z0-9_.-]+\.(sh|py)' | sort -u \
+    | while read -r hook; do
+        name="$(basename "$hook")"
+        grep -qF "$name" "$SETTINGS" 2>/dev/null && continue
+        grep -qF ":$name" "$HOME/.claude/claude-skills-hooks" 2>/dev/null && continue
+        echo "$hook"
+      done
+}
+
+write_status() {
+  local err="${1:-}" behind=0 ahead=0 subjects="" dirty
+  if [ -z "$err" ] && git_ rev-parse --verify -q '@{u}' >/dev/null; then
+    read -r ahead behind < <(git_ rev-list --left-right --count 'HEAD...@{u}')
+    subjects="$(git_ log --format=%s -n 5 'HEAD..@{u}')"
+  elif [ -z "$err" ]; then
+    err="no upstream branch"
+  fi
+  dirty="$(git_ status --porcelain --untracked-files=no | wc -l | tr -d ' ')"
+  mkdir -p "$(dirname "$CACHE")"
+  python3 - "$CACHE" "$behind" "$ahead" "$dirty" "$err" "$subjects" "$DIR" <<'PY'
+import json, os, sys, time
+cache, behind, ahead, dirty, err, subjects, repo = sys.argv[1:]
+status = {"at": int(time.time()), "repo": repo, "behind": int(behind), "ahead": int(ahead),
+          "dirty": int(dirty), "error": err or None, "subjects": [s for s in subjects.split("\n") if s]}
+tmp = cache + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(status, f)
+os.replace(tmp, cache)
+print(json.dumps(status))
+PY
+}
+
+fetch() {
+  # Never prompt: this runs detached from SessionStart and from Walter, with no one to answer.
+  GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=5}" \
+    git_ fetch --quiet 2>/dev/null
+}
+
+case "${1:-}" in
+  --status)
+    # Leaves the file's mtime alone where it can, since that is the fetch throttle.
+    if [ -f "$CACHE" ]; then touch -r "$CACHE" "$CACHE.ref"; write_status; touch -r "$CACHE.ref" "$CACHE"; rm -f "$CACHE.ref"
+    else write_status; fi
+    exit 0 ;;
+  --check)
+    if [ -f "$CACHE" ] && [ $(( $(date +%s) - $(stat -f %m "$CACHE" 2>/dev/null || stat -c %Y "$CACHE") )) -lt "$TTL" ]; then
+      exec "$SELF" --status
+    fi
+    if fetch; then write_status; else write_status "fetch failed"; fi
+    exit 0 ;;
+  "") ;;
+  *) sed -n '2,8p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+
+fetch || { echo "claude-skills-update: fetch failed — offline, or no access to $(git_ remote get-url origin 2>/dev/null)" >&2; exit 1; }
+git_ rev-parse --verify -q '@{u}' >/dev/null || { echo "claude-skills-update: $(git_ branch --show-current) has no upstream" >&2; exit 1; }
+if [ -n "$(git_ status --porcelain --untracked-files=no)" ]; then
+  echo "claude-skills-update: $DIR has uncommitted changes — commit or stash them first" >&2
+  write_status >/dev/null; exit 1
+fi
+
+old="$(git_ rev-parse HEAD)"
+if ! git_ merge --ff-only --quiet '@{u}' 2>/dev/null; then
+  echo "claude-skills-update: your commits and upstream's have diverged — rebase by hand (git -C $DIR pull --rebase)" >&2
+  write_status >/dev/null; exit 1
+fi
+new="$(git_ rev-parse HEAD)"
+
+if [ "$old" = "$new" ]; then
+  echo "claude-skills: already current ($(git_ log -1 --format='%h %s'))"
+else
+  echo "claude-skills: $(git_ rev-list --count "$old..$new") new commit(s), ${old:0:7} → ${new:0:7}"
+  git_ log --format='  %h %s' "$old..$new" | head -15
+
+  # A new or deleted command or helper needs its symlink; a changed installer may do anything.
+  if [ -n "$(git_ diff --name-only --diff-filter=AD "$old" "$new" -- commands bin)" ] \
+     || [ -n "$(git_ diff --name-only "$old" "$new" -- install.sh)" ]; then
+    echo "  [run]  install.sh"
+    "$DIR/install.sh" >"${CACHE%.json}-install.log" 2>&1 \
+      || echo "  [warn] install.sh failed — see ${CACHE%.json}-install.log"
+  fi
+  # Walter runs from this clone, so its changes need a rebuild and a restart; docs don't.
+  if [ -d "$HOME/.config/walter" ] \
+     && [ -n "$(git_ diff --name-only "$old" "$new" -- workstation ':!workstation/docs' ':!*.md')" ]; then
+    echo "  [run]  workstation/install.sh (rebuilds and restarts Walter)"
+    "$DIR/workstation/install.sh" >"${CACHE%.json}-workstation.log" 2>&1 \
+      || echo "  [warn] workstation/install.sh failed — see ${CACHE%.json}-workstation.log"
+  fi
+fi
+
+missing="$(unwired)"
+if [ -n "$missing" ]; then
+  echo "  [todo] hooks the installers ship that ~/.claude/settings.json doesn't wire — run"
+  echo "         $DIR/install.sh to wire them:"
+  echo "$missing" | sed 's/^/           /'
+fi
+write_status >/dev/null

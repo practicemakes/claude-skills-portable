@@ -1,0 +1,116 @@
+<!doctype html>
+<!-- The plane page: queue a prompt that starts a session, on a link that drops.
+     Plain HTML so it loads in one small request. Queued prompts live in
+     localStorage and are resent until the server answers; each carries an id,
+     so a resend whose first try landed starts nothing new (server.js spawnOnce). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Walter · go</title>
+<style>
+  body { font: 16px -apple-system, system-ui, sans-serif; margin: 0 auto; padding: 12px; max-width: 640px; background: #111; color: #ddd; }
+  select, textarea, button { font: inherit; width: 100%; box-sizing: border-box; margin: 4px 0; padding: 8px; background: #222; color: #ddd; border: 1px solid #444; border-radius: 6px; }
+  textarea { min-height: 7em; }
+  button { background: #2a4; color: #fff; border: 0; }
+  .row { display: flex; gap: 6px; } .row > * { flex: 1; }
+  .item { border-top: 1px solid #333; padding: 8px 0; white-space: pre-wrap; word-break: break-word; }
+  .meta { font-size: 13px; color: #999; }
+  .queued .meta { color: #da3; } .sent .meta { color: #4c6; } .failed .meta { color: #e55; }
+  a { color: #6af; }
+</style>
+</head>
+<body>
+<div class="meta" id="link">…</div>
+<div class="row"><select id="space"></select><button id="reload" type="button" style="flex:0 0 5em;background:#444">Spaces</button></div>
+<select id="cwd"></select>
+<textarea id="prompt" placeholder="Prompt for a new session"></textarea>
+<button id="queue" type="button">Queue</button>
+<div id="list"></div>
+<p class="meta"><a href="/">Walter</a> to read what they did.</p>
+<script>
+const $ = (id) => document.getElementById(id);
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+let spaces = load('go.spaces', []);
+let outbox = load('go.outbox', []); // { id, space, cwd, prompt, at, state: queued|sent|failed, note }
+let online = null;
+
+function render() {
+  const sp = $('space').value;
+  $('space').innerHTML = spaces.map((s) => `<option>${esc(s.label)}</option>`).join('');
+  if (spaces.some((s) => s.label === sp)) $('space').value = sp; else if (load('go.last', null)) $('space').value = load('go.last', {}).space || '';
+  const cur = spaces.find((s) => s.label === $('space').value);
+  const cw = $('cwd').value || load('go.last', {}).cwd;
+  $('cwd').innerHTML = (cur ? cur.cwds : []).map((c) => `<option value="${esc(c)}">${esc(c.replace(/^\/Users\/[^/]+/, '~'))}</option>`).join('');
+  if (cur && cur.cwds.includes(cw)) $('cwd').value = cw;
+  $('link').textContent = online === null ? 'checking link…' : online ? 'link up' : 'link down; queued prompts go when it comes back';
+  $('list').innerHTML = outbox.slice().reverse().map((o) => `<div class="item ${o.state}"><div class="meta">${o.state}${o.note ? ' · ' + esc(o.note) : ''} · ${o.space} · ${new Date(o.at).toLocaleTimeString()}${o.state !== 'queued' ? ` · <a href="#" data-drop="${o.id}">clear</a>` : ` · <a href="#" data-drop="${o.id}">cancel</a>`}</div>${esc(o.prompt)}</div>`).join('');
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
+
+async function post(path, body) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 20000);
+  try { return await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctl.signal }); } finally { clearTimeout(t); }
+}
+
+async function fetchSpaces() {
+  try {
+    const r = await fetch('/api/state', { cache: 'no-store' });
+    const st = await r.json();
+    spaces = (st.spaces || []).map((s) => ({ label: s.label, cwds: s.cwds }));
+    save('go.spaces', spaces);
+    online = true;
+  } catch { online = false; }
+  render();
+}
+
+let flushing = false;
+async function flush() {
+  if (flushing) return;
+  flushing = true;
+  try {
+    for (const o of outbox.filter((x) => x.state === 'queued')) {
+      let r;
+      try { r = await post('/api/spawn', { id: o.id, space: o.space, cwd: o.cwd, prompt: o.prompt }); } catch { online = false; break; }
+      online = true;
+      if (r.status === 202 || r.status >= 500) continue; // booting, or the server's own trouble: try again
+      const out = await r.json().catch(() => ({}));
+      if (!outbox.includes(o)) continue; // cancelled while it was in flight
+      o.state = r.ok ? 'sent' : 'failed';
+      o.note = r.ok ? out.name || out.pane || 'started' : out.error || `HTTP ${r.status}`;
+      save('go.outbox', outbox);
+    }
+  } finally { flushing = false; render(); }
+}
+
+$('space').onchange = () => { $('cwd').value = ''; render(); };
+$('reload').onclick = fetchSpaces;
+$('queue').onclick = () => {
+  const prompt = $('prompt').value.trim();
+  if (!prompt || !$('space').value || !$('cwd').value) return;
+  const id = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  outbox.push({ id, space: $('space').value, cwd: $('cwd').value, prompt, at: Date.now(), state: 'queued' });
+  save('go.outbox', outbox);
+  save('go.last', { space: $('space').value, cwd: $('cwd').value });
+  $('prompt').value = '';
+  render();
+  flush();
+};
+$('list').onclick = (e) => {
+  const id = e.target.dataset && e.target.dataset.drop;
+  if (!id) return;
+  e.preventDefault();
+  outbox = outbox.filter((o) => o.id !== id);
+  save('go.outbox', outbox);
+  render();
+};
+window.addEventListener('online', flush);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) flush(); });
+setInterval(() => { if (outbox.some((o) => o.state === 'queued')) flush(); }, 8000);
+render();
+fetchSpaces().then(flush);
+</script>
+</body>
+</html>

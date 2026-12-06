@@ -1,0 +1,16 @@
+# Walter as a Herdr plugin: one Claude session per project on start.
+#
+#   herdr plugin link <your claude-skills clone>/workstation/herdr-plugin
+#
+# Pair it with `[session] resume_agents_on_restore = false` in Herdr's
+# config.toml, or a restart resumes every Claude pane the old board had and the
+# seed finds each project already running. Output: herdr plugin log list.
+id = "walter"
+name = "Walter"
+version = "0.1.0"
+min_herdr_version = "0.8.2"
+description = "Start one Claude session per template project when the server starts"
+platforms = ["macos", "linux"]
+
+[[startup]]
+command = ["python3", "../scripts/herdr-spaces.py", "--seed"]

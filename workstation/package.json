@@ -1,0 +1,36 @@
+{
+  "name": "walter",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Herdr space orchestration for Claude Code, with a triage dashboard",
+  "packageManager": "yarn@1.22.19",
+  "scripts": {
+    "postinstall": "chmod +x node_modules/node-pty/prebuilds/*/spawn-helper 2>/dev/null || true",
+    "dashboard": "vite build dashboard/web && node dashboard/server.js",
+    "dashboard:build": "vite build dashboard/web",
+    "dashboard:dev": "vite dashboard/web",
+    "clicks": "node dashboard/clicks.js",
+    "sends": "node dashboard/sends.js",
+    "typecheck": "tsc -p dashboard/jsconfig.json",
+    "test": "tsc -p dashboard/jsconfig.json && node --test dashboard/*.test.js && python3 -m unittest discover -s scripts -p 'test_*.py'"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@types/ws": "^8.18.2",
+    "@vitejs/plugin-react": "^6.1.1",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.2"
+  },
+  "dependencies": {
+    "node-pty": "^1.1.0",
+    "ws": "^8.22.0"
+  }
+}

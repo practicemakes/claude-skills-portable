@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""pr-wait — block until a teammate does something to a PR, then exit saying what.
+
+  pr-wait 874 876@142ed3b4                         a change to any of these PRs
+  pr-wait --needs-review alice [--seen 874@d965]   a PR by alice is ready for your review
+  Both can go in one call. Options: --repo owner/name, --max <minutes> (480), --interval <s> (60)
+
+Launch it with Bash `run_in_background: true` and end the turn; its exit wakes you (as bin/ci-wait).
+One line per change, and the first word is the verdict:
+
+  MERGED | CLOSED       the PR left the queue (also when it already had at launch)
+  PUSHED                new head; `876@<sha>` binds the head you last read, so a push between
+                        your read and this launch still counts
+  APPROVED | CHANGES    someone's latest review became that, since launch
+  DISMISSED             an approval stopped counting
+  NEEDS-REVIEW          open, not a draft, required checks green (bin/ci-wait decides), no standing
+                        approval from you, and its head isn't in --seen
+
+Exit 0 a change, 124 --max reached, 2 usage or 10 polls in a row that gh couldn't answer.
+"""
+import argparse
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
+CI_WAIT = pathlib.Path(__file__).resolve().parent / "ci-wait"
+MAX_ERRORS = 10  # a laptop asleep or offline for a few polls mustn't end an 8-hour wait
+
+
+class Fail(Exception):
+    pass
+
+
+def gh(*a):
+    try:
+        r = subprocess.run(["gh", *a], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise Fail(f"gh {' '.join(a[:3])}: timed out")
+    if r.returncode:
+        raise Fail(f"gh {' '.join(a[:3])}: {r.stderr.strip()[:200]}")
+    return r.stdout
+
+
+def verdicts(reviews):
+    """{login: latest APPROVED / CHANGES_REQUESTED / DISMISSED}. A later comment doesn't undo one.
+    GitHub rewrites a stale approval to DISMISSED, and keeps it through a clean update-branch, so
+    the review's commit is not compared with the head."""
+    out = {}
+    for r in sorted(reviews, key=lambda r: r.get("submittedAt") or ""):
+        if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            out[(r.get("author") or {}).get("login", "ghost").lower()] = r["state"]
+    return out
+
+
+def split(spec):
+    n, _, sha = spec.lstrip("#").partition("@")
+    if not n.isdigit():
+        raise argparse.ArgumentTypeError(f"want <pr> or <pr>@<sha>, got {spec}")
+    return n, sha
+
+
+def changes(n, sha, before):
+    """(lines, reviews now) for one PR. `before` is None on the first poll."""
+    v = json.loads(gh("pr", "view", n, "--json", "state,headRefOid,reviews"))
+    head, now = v["headRefOid"], verdicts(v["reviews"])
+    if v["state"] != "OPEN":
+        return [f"{v['state']} #{n} @{head[:8]}"], head, now
+    lines = []
+    if sha and not head.startswith(sha):
+        lines.append(f"PUSHED #{n} @{head[:8]} (was {sha[:8]})")
+    if before is not None:
+        for who in sorted(now):
+            if now[who] != before.get(who):
+                word = {"CHANGES_REQUESTED": "CHANGES"}.get(now[who], now[who])
+                lines.append(f"{word} #{n} @{head[:8]} by {who}")
+    return lines, head, now
+
+
+def needs_review(authors, seen, me):
+    lines = []
+    for a in authors:
+        for p in json.loads(gh("pr", "list", "--author", a, "--state", "open", "--limit", "50",
+                               "--json", "number,isDraft,headRefOid,reviews")):
+            n, head = str(p["number"]), p["headRefOid"]
+            if p["isDraft"] or verdicts(p["reviews"]).get(me) == "APPROVED":
+                continue
+            if any(s == n and sha and head.startswith(sha) for s, sha in seen):
+                continue
+            # --max 0: one look, 0 only when the required checks are decided and green.
+            if subprocess.run([str(CI_WAIT), n, "--max", "0"], capture_output=True).returncode == 0:
+                lines.append(f"NEEDS-REVIEW #{n} @{head[:8]} by {a}")
+    return lines
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("prs", nargs="*", type=split)
+    ap.add_argument("--needs-review", default="", metavar="LOGIN,...")
+    ap.add_argument("--seen", default="", metavar="PR@SHA,...")
+    ap.add_argument("--repo")
+    ap.add_argument("--max", type=float, default=480)
+    ap.add_argument("--interval", type=float, default=60)
+    o = ap.parse_args()
+    authors = [a for a in o.needs_review.split(",") if a]
+    try:
+        seen = [split(s) for s in o.seen.split(",") if s]
+    except argparse.ArgumentTypeError as e:
+        ap.error(str(e))
+    if not o.prs and not authors:
+        ap.error("name a PR or --needs-review")
+    if o.repo:
+        os.environ["GH_REPO"] = o.repo  # ci-wait's gh calls read it too
+
+    deadline = time.time() + o.max * 60
+    heads, before, me, errors = dict(o.prs), {}, None, 0
+    while True:
+        try:
+            lines = []
+            for n in heads:
+                got, head, now = changes(n, heads[n], before.get(n))
+                lines += got
+                heads[n], before[n] = heads[n] or head, now
+            if authors:
+                me = me or gh("api", "user", "--jq", ".login").strip().lower()
+                lines += needs_review(authors, seen, me)
+            errors = 0
+            if lines:
+                print("\n".join(lines))
+                return 0
+        except (Fail, ValueError, KeyError) as e:
+            errors += 1
+            if errors >= MAX_ERRORS:
+                print(f"ERROR {e}")
+                return 2
+        if time.time() >= deadline:
+            what = [f"#{n}" for n in heads] + [f"reviews for {a}" for a in authors]
+            print(f"TIMEOUT nothing in {o.max:g}m on {', '.join(what)}")
+            return 124
+        time.sleep(o.interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
